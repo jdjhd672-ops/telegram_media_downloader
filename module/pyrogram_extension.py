@@ -3,6 +3,7 @@
 import asyncio
 import html
 import os
+import re
 import secrets
 import struct
 import time
@@ -532,6 +533,101 @@ async def _upload_signal_message(
             )
 
 
+def _utf16_to_index(text: str, offset: int) -> int:
+    """Convert a Telegram UTF-16 offset to a Python string index."""
+    units = 0
+    for index, character in enumerate(text):
+        next_units = units + get_utf16_length(character)
+        if next_units > offset:
+            return index
+        if next_units == offset:
+            return index + 1
+        units = next_units
+    return len(text)
+
+
+def strip_source_channel_username(
+    text: str,
+    entities: Optional[List[pyrogram.types.MessageEntity]],
+    username: Optional[str],
+):
+    """Remove a source channel's public mention and links from message text."""
+    username = (username or "").lstrip("@").strip()
+    if not text or not username:
+        return text, entities
+
+    escaped_username = re.escape(username)
+    patterns = [
+        re.compile(
+            rf"(?<![A-Za-z0-9_])@{escaped_username}(?![A-Za-z0-9_])", re.IGNORECASE
+        ),
+        re.compile(
+            rf"(?<![A-Za-z0-9_])(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/"
+            rf"(?:s/)?{escaped_username}(?![A-Za-z0-9_])"
+            rf"(?:/[A-Za-z0-9_?=&%+#./-]*)?(?:\?[A-Za-z0-9_?=&%+#./-]*)?",
+            re.IGNORECASE,
+        ),
+    ]
+    spans = [match.span() for pattern in patterns for match in pattern.finditer(text)]
+
+    link_pattern = re.compile(
+        rf"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/"
+        rf"(?:s/)?{escaped_username}(?:[/?#]|$)",
+        re.IGNORECASE,
+    )
+    for entity in entities or []:
+        if link_pattern.match(getattr(entity, "url", "") or ""):
+            start = _utf16_to_index(text, entity.offset)
+            end = _utf16_to_index(text, entity.offset + entity.length)
+            spans.append((start, end))
+
+    if not spans:
+        return text, entities
+
+    spans.sort()
+    merged_spans = []
+    for start, end in spans:
+        if merged_spans and start <= merged_spans[-1][1]:
+            merged_spans[-1] = (merged_spans[-1][0], max(merged_spans[-1][1], end))
+        else:
+            merged_spans.append((start, end))
+
+    unit_spans = [
+        (get_utf16_length(text[:start]), get_utf16_length(text[:end]))
+        for start, end in merged_spans
+    ]
+
+    cleaned_text = text
+    for start, end in reversed(merged_spans):
+        cleaned_text = cleaned_text[:start] + cleaned_text[end:]
+
+    cleaned_entities = []
+    for entity in entities or []:
+        start = entity.offset
+        end = entity.offset + entity.length
+
+        def map_offset(offset):
+            removed = 0
+            for remove_start, remove_end in unit_spans:
+                if offset <= remove_start:
+                    break
+                if offset >= remove_end:
+                    removed += remove_end - remove_start
+                else:
+                    return remove_start - removed
+            return offset - removed
+
+        new_start = map_offset(start)
+        new_end = map_offset(end)
+        if new_end > new_start:
+            updated_entity = deepcopy(entity)
+            updated_entity.offset = new_start
+            updated_entity.length = new_end - new_start
+            cleaned_entities.append(updated_entity)
+
+    return cleaned_text, cleaned_entities or None
+
+
 def truncate_caption(
     text: str,
     entities: Optional[List[pyrogram.raw.base.MessageEntity]] = None,
@@ -593,6 +689,8 @@ async def process_caption(
     upload_telegram_chat_id,
     caption: str,
     caption_entities: Optional[List[pyrogram.types.MessageEntity]],
+    source_username: Optional[str] = None,
+    append_contact: bool = True,
 ):
     """
     Process message caption: Use plain text without formatting for ad filtering and synchronously update caption_entities.
@@ -607,21 +705,31 @@ async def process_caption(
         Returns:
         str: Cleaned caption
     """
-    if not caption:
+    advertisement = app.group_add_advertisement.get(
+        upload_telegram_chat_id, app.contact_text
+    ) or ""
+    if not append_contact and not caption:
+        return None
+    if not caption and not advertisement:
         return None
 
-    update_caption = caption
-    if caption and caption_entities:
-        update_caption = pyrogram.parser.Parser.unparse(caption, caption_entities, True)
+    update_caption = caption or ""
+    entities = caption_entities
+    if app.remove_source_channel_username and source_username:
+        update_caption, entities = strip_source_channel_username(
+            update_caption, entities, source_username
+        )
+    if update_caption and entities:
+        update_caption = pyrogram.parser.Parser.unparse(update_caption, entities, True)
 
     for ad_text in app.replace_advertisement_list:
         update_caption = update_caption.replace(ad_text, "")
 
-    advertisement = app.group_add_advertisement.get(upload_telegram_chat_id, "")
-
-    ad_length = get_utf16_length(f"\n{advertisement}" if advertisement else "")
-
     max_caption_length = 4096 if client.me and client.me.is_premium else 1024
+    if get_utf16_length(advertisement) > max_caption_length:
+        advertisement = truncate_caption(advertisement, limit=max_caption_length)[0]
+    contact_separator = "\n" if caption and advertisement else ""
+    ad_length = get_utf16_length(f"{contact_separator}{advertisement}")
     available_length = max_caption_length - ad_length
 
     try:
@@ -637,8 +745,9 @@ async def process_caption(
         new_caption, new_entities, available_length
     )
 
-    if advertisement:
-        truncated_caption += f"\n{advertisement}"
+    if append_contact and advertisement:
+        separator = "\n" if truncated_caption else ""
+        truncated_caption += f"{separator}{advertisement}"
 
     try:
         if truncated_entities:
@@ -731,14 +840,23 @@ async def _upload_telegram_chat_message(
         node.upload_telegram_chat_id,
         message.caption,
         message.caption_entities,
+        source_username=getattr(getattr(message, "chat", None), "username", None),
+        append_contact=not bool(message.media_group_id),
     )
 
     new_text = None
     # proc only text
     if not message.media and message.text:
         new_text = await process_caption(
-            client, app, node.upload_telegram_chat_id, message.text, message.entities
+            client,
+            app,
+            node.upload_telegram_chat_id,
+            message.text,
+            message.entities,
+            source_username=getattr(getattr(message, "chat", None), "username", None),
         )
+        if not new_text:
+            return ForwardStatus.SkipForward
 
     if message.caption and message.media_group_id:
         app.set_caption_name(node.chat_id, message.media_group_id, message.caption)
@@ -751,7 +869,7 @@ async def _upload_telegram_chat_message(
             if node.reply_to_message:
                 if message.text:
                     await node.reply_to_message.reply(
-                        message.text,
+                        message.text if new_text is None else new_text,
                         message_thread_id=node.topic_id,
                     )
                 elif message.photo:
@@ -784,12 +902,14 @@ async def _upload_telegram_chat_message(
                         node.upload_telegram_chat_id,
                         new_text,
                         parse_mode=enums.ParseMode.HTML,
+                        message_thread_id=node.topic_id,
                     )
                 else:
                     await message.copy(
                         node.upload_telegram_chat_id,
                         caption=caption,
                         parse_mode=enums.ParseMode.HTML,
+                        message_thread_id=node.topic_id,
                     )
         else:
             await _upload_signal_message(
@@ -897,6 +1017,43 @@ async def forward_multi_media(
     return await proc_cache_forward(client, node, message, bool(file_name), app)
 
 
+async def _append_contact_to_media_group_item(
+    client: pyrogram.Client,
+    app: Application,
+    node: TaskNode,
+    media_item: pyrogram.raw.types.InputSingleMedia,
+):
+    """Append the configured contact once to a media group's caption."""
+    contact = app.group_add_advertisement.get(
+        node.upload_telegram_chat_id, app.contact_text
+    ) or ""
+    if not contact:
+        return
+
+    max_caption_length = 4096 if client.me and client.me.is_premium else 1024
+    base_text = media_item.message or ""
+    separator = "\n" if base_text else ""
+    available_length = max_caption_length - get_utf16_length(base_text + separator)
+    if available_length <= 0:
+        return
+    contact = truncate_caption(contact, limit=available_length)[0]
+    if not contact:
+        return
+
+    contact_text, contact_entities = (
+        await client.parser.parse(contact)
+    ).values()
+    offset = get_utf16_length(base_text + separator)
+    media_item.message = f"{base_text}{separator}{contact_text}"
+
+    updated_entities = list(media_item.entities or [])
+    for entity in contact_entities or []:
+        appended_entity = deepcopy(entity)
+        appended_entity.offset += offset
+        updated_entities.append(appended_entity)
+    media_item.entities = updated_entities or None
+
+
 async def proc_cache_forward(
     client: pyrogram.Client,
     node: TaskNode,
@@ -940,19 +1097,19 @@ async def proc_cache_forward(
             if media_item:
                 multi_media.append(media_item)
 
-        if len(multi_media) > 1:
-            caption_item = None
+        caption_item = next((item for item in multi_media if item.message), None)
+        if caption_item is None and multi_media:
+            caption_item = multi_media[0]
+        if caption_item:
             for item in multi_media:
-                if item.message:
-                    caption_item = item
-                    break
-            if caption_item:
-                for item in multi_media:
-                    if item is not caption_item:
-                        item.message = ""
-                        item.entities = None
+                if item is not caption_item:
+                    item.message = ""
+                    item.entities = None
 
         node.media_group_ids.pop(message.media_group_id)
+
+    if caption_item:
+        await _append_contact_to_media_group_item(client, app, node, caption_item)
 
     forward_status = ForwardStatus.SuccessForward
 
