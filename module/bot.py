@@ -678,23 +678,47 @@ async def set_contact(client: pyrogram.Client, message: pyrogram.types.Message):
 
 
 class MessageProcessor:
-    """Helper class for processing message captions and entities."""
+    """Helper class for processing message text and captions."""
 
     def __init__(self, raw_message, filter_str):
         self.raw_message = raw_message
-        self.raw_caption = raw_message.caption
+        self.raw_caption = (
+            raw_message.caption
+            if raw_message.caption is not None
+            else raw_message.text
+        )
+        if self.raw_caption is None:
+            raise ValueError("The linked message has no text or caption.")
+        self.raw_entities = (
+            raw_message.caption_entities
+            if raw_message.caption is not None
+            else raw_message.entities
+        ) or []
         self.filter_str = filter_str
-        self.raw_filter_str = pyrogram.parser.utils.add_surrogates(filter_str)
-        self.raw_caption_str = pyrogram.parser.utils.add_surrogates(raw_message.caption)
-        self.idx = self.raw_caption_str.find(self.raw_filter_str)
-        self.start_offset = self.idx
-        self.end_offset = self.idx + get_utf16_length(filter_str)
+        self.idx = self.raw_caption.find(filter_str)
+        if self.idx < 0:
+            raise ValueError("The specified text was not found in the linked message.")
+        self.start_offset = get_utf16_length(self.raw_caption[: self.idx])
+        self.end_offset = self.start_offset + get_utf16_length(filter_str)
         self.filtered_entities = []
+
+    @staticmethod
+    def _utf16_offset_to_index(text, offset):
+        """Convert a Telegram UTF-16 entity offset to a Python string index."""
+        code_units = 0
+        for index, character in enumerate(text):
+            next_code_units = code_units + get_utf16_length(character)
+            if offset < next_code_units:
+                return index
+            if offset == next_code_units:
+                return index + 1
+            code_units = next_code_units
+        return len(text)
 
     # pylint: disable = R0916
     def process_entities(self):
         """Process and filter message entities."""
-        for entity in self.raw_message.caption_entities:
+        for entity in self.raw_entities:
             cur_start_offset = entity.offset
             cur_end_offset = entity.offset + entity.length
 
@@ -730,7 +754,9 @@ class MessageProcessor:
 
     def extract_text(self, total_span):
         """Extract and process text with adjusted entity offsets."""
-        text = self.raw_caption[total_span[0] : total_span[1]]
+        start_index = self._utf16_offset_to_index(self.raw_caption, total_span[0])
+        end_index = self._utf16_offset_to_index(self.raw_caption, total_span[1])
+        text = self.raw_caption[start_index:end_index]
         for entity in self.filtered_entities:
             entity.offset -= total_span[0]
         return pyrogram.parser.Parser.unparse(text, self.filtered_entities, True)
