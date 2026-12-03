@@ -191,6 +191,8 @@ allowed_user_ids:
 - 'me'
 date_format: '%Y_%m'
 enable_download_txt: false
+remove_source_channel_username: true
+contact_text: ""
 ```
 
 - **api_hash** - 你从电报应用程序获得的 api_hash
@@ -233,6 +235,17 @@ enable_download_txt: false
 - **allowed_user_ids** - 允许哪些人使用机器人，默认登录账号可以使用，带@的名称请加单引号
 - **date_format** - 支持自定义配置file_path_prefix中media_datetime的格式，具体格式查看 [python-datetime](https://docs.python.org/zh-cn/3/library/time.html)
 - **enable_download_txt** 启用下载txt文件，默认`false`
+- **remove_source_channel_username** 转发时自动清除来源频道用户名和对应的 `t.me` 链接，默认`true`
+- **contact_text** 转发时附加到消息文本或媒体说明末尾的联系方式；也可以在机器人里使用 `/set_contact 联系方式` 设置
+
+机器人转发命令支持论坛话题。目标参数请使用该话题内一条消息的链接，例如私有群链接格式为 `https://t.me/c/群组ID/话题ID/消息ID`：
+
+```text
+/forward 来源群链接 目标话题消息链接 起始消息ID 结束消息ID
+/listen_forward 来源群链接 目标话题消息链接 [过滤条件]
+```
+
+可对同一来源群多次执行 `/listen_forward`，分别指定不同目标话题。使用 `/set_ad 目标群链接 联系方式` 可为某个目标群覆盖全局联系方式。
 
 ## 执行
 
