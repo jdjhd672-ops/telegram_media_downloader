@@ -20,5 +20,12 @@ media_types:
 - document
 - voice
 - video_note
+# Remove the source channel's @username and t.me links from forwarded captions/text.
+remove_source_channel_username: true
+# Appended to forwarded text and captions. Set with /set_contact in the bot.
+contact_text: ""
+# Optional contact overrides by destination chat ID. Set with /set_ad in the bot.
+# group_add_advertisement:
+#   -1001234567890: "@your_contact"
 # in linux please use /
 # save_path: E:\github\telegram_media_downloader
