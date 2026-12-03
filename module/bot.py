@@ -172,6 +172,12 @@ class DownloadBot:
                     "Listen forward, use the method to directly enter /listen_forward to view"
                 ),
             ),
+            types.BotCommand("set_contact", "Set the default contact text"),
+            types.BotCommand("set_ad", "Set contact text for a destination chat"),
+            types.BotCommand("add_replace_ad", "Remove matching text from captions"),
+            types.BotCommand(
+                "remove_replace_ad", "Remove a caption replacement rule"
+            ),
             types.BotCommand(
                 "add_filter",
                 _t(
@@ -278,6 +284,34 @@ class DownloadBot:
             MessageHandler(
                 add_filter,
                 filters=pyrogram.filters.command(["add_filter"])
+                & pyrogram.filters.user(self.allowed_user_ids),
+            )
+        )
+        self.bot.add_handler(
+            MessageHandler(
+                set_contact,
+                filters=pyrogram.filters.command(["set_contact"])
+                & pyrogram.filters.user(self.allowed_user_ids),
+            )
+        )
+        self.bot.add_handler(
+            MessageHandler(
+                set_add_advertisement,
+                filters=pyrogram.filters.command(["set_ad"])
+                & pyrogram.filters.user(self.allowed_user_ids),
+            )
+        )
+        self.bot.add_handler(
+            MessageHandler(
+                add_replace_advertisement_filter,
+                filters=pyrogram.filters.command(["add_replace_ad"])
+                & pyrogram.filters.user(self.allowed_user_ids),
+            )
+        )
+        self.bot.add_handler(
+            MessageHandler(
+                remove_replace_advertisement_filter,
+                filters=pyrogram.filters.command(["remove_replace_ad"])
                 & pyrogram.filters.user(self.allowed_user_ids),
             )
         )
@@ -391,6 +425,10 @@ async def send_help_str(client: pyrogram.Client, chat_id):
         f"/forward - {_t('Forward messages')}\n"
         f"/listen_forward - {_t('Listen for forwarded messages')}\n"
         f"/forward_to_comments - {_t('Forward a specific media to a comment section')}\n"
+        "/set_contact <text> - Set the contact appended to forwarded posts\n"
+        "/set_ad <destination link> <text> - Override contact for one destination\n"
+        "/add_replace_ad <sample message link> <text> - Remove matching caption text\n"
+        "/remove_replace_ad <sample message link> <text> - Remove a caption rule\n"
         f"/set_language - {_t('Set language')}\n"
         f"/stop - {_t('Stop bot download or forward')}\n\n"
         # f"/add_replace_ad - {_t('Add replace advertisement filter')}\n"
@@ -617,7 +655,8 @@ async def set_add_advertisement(
 
     try:
         chat_id, _, _ = await parse_link(_bot.client, mesage_link)
-        _bot.app.group_add_advertisement[chat_id] = advertisement_str
+        chat = await _bot.client.get_chat(chat_id)
+        _bot.app.group_add_advertisement[chat.id] = advertisement_str
         _bot.app.update_config(True)
         await client.send_message(
             message.from_user.id, f"{_t('Set advertisement')} : {advertisement_str}"
@@ -627,6 +666,15 @@ async def set_add_advertisement(
             message.from_user.id, f"{_t('Parse link error')}: {e}"
         )
         return
+
+
+async def set_contact(client: pyrogram.Client, message: pyrogram.types.Message):
+    """Set or clear the default contact appended to forwarded posts."""
+    args = message.text.split(maxsplit=1)
+    _bot.app.contact_text = args[1].strip() if len(args) > 1 else ""
+    _bot.app.update_config(True)
+    result = _bot.app.contact_text or "(cleared)"
+    await client.send_message(message.from_user.id, f"Contact text set to: {result}")
 
 
 class MessageProcessor:
@@ -790,8 +838,9 @@ async def remove_replace_advertisement_filter(
                 message.from_user.id, f"{_t('Remove filter')} : {filter_str}"
             )
         else:
-            _bot.app.replace_advertisement_list.append(filter_str)
-            await client.send_message()
+            await client.send_message(
+                message.from_user.id, f"{_t('Filter')} : {filter_str} {_t('not exist')}"
+            )
         _bot.app.update_config(True)
     except Exception as e:
         await client.send_message(
@@ -1081,7 +1130,7 @@ async def get_forward_task_node(
     node = TaskNode(
         chat_id=src_chat.id,
         from_user_id=message.from_user.id,
-        upload_telegram_chat_id=dst_chat_id,
+        upload_telegram_chat_id=dst_chat.id,
         reply_message_id=last_reply_message.id,
         replay_message=last_reply_message.text,
         has_protected_content=src_chat.has_protected_content,
@@ -1134,7 +1183,8 @@ async def forward_message_impl(
             message.from_user.id,
             f"{_t('Invalid command format')}."
             f"{_t('Please use')} "
-            "/forward https://t.me/c/src_chat https://t.me/c/dst_chat "
+            "/forward https://t.me/c/src_chat "
+            "https://t.me/c/dst_chat/topic_id/message_id "
             f"1 400 `[`{_t('Filter')}`]`\n",
         )
 
@@ -1304,19 +1354,19 @@ async def start_message_monitor():
     Starts monitoring all chats that need to be forwarded.
     Runs every 60 seconds to check for new messages.
     """
-    last_message_ids = {}  # 存储每个聊天的最后处理的消息ID
+    last_message_ids = {}  # Store the last processed message ID per route.
 
     while _bot.is_running:
         try:
-            for chat_id, node in _bot.listen_forward_chat.items():
-                if not node.is_running:
+            for route_key, node in list(_bot.listen_forward_chat.items()):
+                if not node.is_running or node.is_stop_transmission:
                     continue
 
-                last_id = last_message_ids.get(chat_id, 0)
+                last_id = last_message_ids.get(route_key, 0)
                 new_last_id = await check_new_messages(
-                    _bot.client, chat_id, node, last_id
+                    _bot.client, node.chat_id, node, last_id
                 )
-                last_message_ids[chat_id] = new_last_id
+                last_message_ids[route_key] = new_last_id
 
         except Exception as e:
             logger.exception(f"Error in message monitor: {e}")
@@ -1336,7 +1386,8 @@ async def set_listen_forward_msg(
         await client.send_message(
             message.from_user.id,
             f"{_t('Invalid command format')}. {_t('Please use')} /listen_forward "
-            f"https://t.me/c/src_chat https://t.me/c/dst_chat [{_t('Filter')}]\n",
+            f"https://t.me/c/src_chat "
+            f"https://t.me/c/dst_chat/topic_id/message_id [{_t('Filter')}]\n",
         )
         return
 
@@ -1356,11 +1407,18 @@ async def set_listen_forward_msg(
     if not node:
         return
 
-    if node.chat_id in _bot.listen_forward_chat:
-        _bot.remove_task_node(_bot.listen_forward_chat[node.chat_id].task_id)
+    route_key = (
+        node.chat_id,
+        node.upload_telegram_chat_id,
+        node.topic_id or 0,
+    )
+    previous_node = _bot.listen_forward_chat.get(route_key)
+    if previous_node:
+        previous_node.stop_transmission()
+        _bot.task_node.pop(previous_node.task_id, None)
 
     node.is_running = True
-    _bot.listen_forward_chat[node.chat_id] = node
+    _bot.listen_forward_chat[route_key] = node
 
     if not hasattr(_bot, "monitor_task") or _bot.monitor_task is None:
         _bot.monitor_task = _bot.app.loop.create_task(start_message_monitor())
