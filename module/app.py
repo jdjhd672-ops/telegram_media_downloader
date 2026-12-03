@@ -417,6 +417,8 @@ class Application:
             yaml.comments.CommentedSeq([])
         )
         self.group_add_advertisement: dict = {}
+        self.remove_source_channel_username: bool = True
+        self.contact_text: str = ""
         self.forward_limit_call = LimitCall(max_limit_call_times=33)
 
         self.loop = asyncio.new_event_loop()
@@ -564,6 +566,16 @@ class Application:
             "replace_advertisement_list",
             self.replace_advertisement_list,
             yaml.comments.CommentedSeq,
+        )
+
+        self.remove_source_channel_username = get_config(
+            _config,
+            "remove_source_channel_username",
+            self.remove_source_channel_username,
+            bool,
+        )
+        self.contact_text = get_config(
+            _config, "contact_text", self.contact_text, str
         )
 
         if _config.get("group_add_advertisement"):
@@ -895,6 +907,10 @@ class Application:
         self.config["filter_advertisement_list"] = self.filter_advertisement_list
         self.config["replace_advertisement_list"] = self.replace_advertisement_list
         self.config["group_add_advertisement"] = self.group_add_advertisement
+        self.config["remove_source_channel_username"] = (
+            self.remove_source_channel_username
+        )
+        self.config["contact_text"] = self.contact_text
 
         if immediate:
             with open(self.config_file, "w", encoding="utf-8") as yaml_file:
